@@ -1,0 +1,43 @@
+# Unreal Engine generated data
+**/Binaries/
+**/DerivedDataCache/
+**/Intermediate/
+**/Saved/
+**/.vs/
+
+# IDE and generated project files
+*.sln
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+.idea/
+.vscode/
+
+# Build products and logs
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.obj
+*.log
+*.tmp
+
+# Local agent/MCP configuration
+/.claude/
+/.codex/
+/.mcp.json
+/CLAUDE.md
+
+# Only publish the self-contained DoubaoRealtime plugin from this workspace
+/Plugins/*
+!/Plugins/DoubaoRealtime/
+!/Plugins/DoubaoRealtime/**
+/Plugins/DoubaoRealtime/Binaries/
+/Plugins/DoubaoRealtime/Intermediate/
+/Plugins/DoubaoRealtime/Saved/
+
+# Local scratch directory
+/新建文件夹/
