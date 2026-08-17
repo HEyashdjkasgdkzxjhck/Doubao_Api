@@ -48,6 +48,7 @@ bool FDoubaoMicrophoneCapture::Restart(FString& OutError)
 
 bool FDoubaoMicrophoneCapture::OpenAndStart(FString& OutError)
 {
+    int32 CaptureDeviceIndex = Audio::DefaultDeviceIndex;
     Audio::FCaptureDeviceInfo DeviceInfo;
     if (Capture.GetCaptureDeviceInfo(DeviceInfo))
     {
@@ -58,11 +59,27 @@ bool FDoubaoMicrophoneCapture::OpenAndStart(FString& OutError)
     else
     {
         UE_LOG(LogDoubaoRealtime, Warning, TEXT("AudioCapture default device information is unavailable"));
+
+        TArray<Audio::FCaptureDeviceInfo> ActiveDevices;
+        const int32 NumActiveDevices = Capture.GetCaptureDevicesAvailable(ActiveDevices);
+        if (NumActiveDevices > 0 && !ActiveDevices.IsEmpty())
+        {
+            CaptureDeviceIndex = 0;
+            DeviceInfo = ActiveDevices[0];
+            UE_LOG(LogDoubaoRealtime, Warning,
+                TEXT("AudioCapture falling back to active input DeviceIndex=%d Name=%s PreferredSampleRate=%d NumChannels=%d"),
+                CaptureDeviceIndex, *DeviceInfo.DeviceName, DeviceInfo.PreferredSampleRate, DeviceInfo.InputChannels);
+        }
+        else
+        {
+            UE_LOG(LogDoubaoRealtime, Error, TEXT("AudioCapture found no active input devices"));
+        }
     }
 
     if (!Capture.IsStreamOpen())
     {
         Audio::FAudioCaptureDeviceParams Params;
+        Params.DeviceIndex = CaptureDeviceIndex;
         Params.PCMAudioEncoding = Audio::EPCMAudioEncoding::FLOATING_POINT_32;
         const Audio::FOnAudioCaptureFunction Callback =
             [this](const void* AudioData, int32 NumFrames, int32 NumChannels, int32 SampleRate, double, bool bOverflow)
@@ -73,7 +90,9 @@ bool FDoubaoMicrophoneCapture::OpenAndStart(FString& OutError)
         constexpr uint32 DesiredFramesPerBuffer = 320;
         if (!Capture.OpenAudioCaptureStream(Params, Callback, DesiredFramesPerBuffer))
         {
-            OutError = TEXT("Unable to open the default audio capture stream");
+            OutError = CaptureDeviceIndex == Audio::DefaultDeviceIndex
+                ? TEXT("Unable to open the default audio capture stream")
+                : FString::Printf(TEXT("Unable to open active audio capture device index %d"), CaptureDeviceIndex);
             Resampler = nullptr;
             return false;
         }

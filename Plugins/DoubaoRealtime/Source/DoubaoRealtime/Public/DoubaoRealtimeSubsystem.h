@@ -19,6 +19,7 @@ class FDoubaoWebSocketClient;
 class FDoubaoMicrophoneCapture;
 class FDoubaoAudioResampler;
 class FDoubaoStreamingAudioPlayer;
+struct FDoubaoResponsePlaybackState;
 
 UCLASS(BlueprintType)
 class DOUBAOREALTIME_API UDoubaoRealtimeSubsystem : public UGameInstanceSubsystem
@@ -76,6 +77,9 @@ public:
 
     UFUNCTION(BlueprintPure, Category="Doubao Realtime")
     FString GetSessionID() const;
+
+    UFUNCTION(BlueprintPure, Category="Doubao Realtime")
+    bool IsResponsePlaying() const;
 
     UFUNCTION(BlueprintCallable, Category="Doubao Realtime|Runtime Settings")
     void SetBotName(const FString& Value);
@@ -156,10 +160,14 @@ private:
     bool SendJsonEvent(int32 EventID, const FString& JsonPayload, const FString& EventSessionID = FString());
     bool SendAudioEvent(TConstArrayView<uint8> PcmBytes);
     bool PumpMicrophonePackets(float DeltaTime);
+    bool PumpResponsePlayback(float DeltaTime);
     int32 DrainMicrophonePackets(int32 MaxPackets);
     void LogAudioStatistics(bool bForce);
     void StopAudioInput(bool bSendEndASR);
     void ShutdownSessionAudio();
+    bool ShouldInterruptCurrentResponse() const;
+    void InterruptCurrentResponseInternal(bool bSendClientInterrupt);
+    void RefreshResponsePlaybackState();
     void ReportError(int32 EventID, int32 StatusCode, const FString& Message, bool bEnterErrorState = true);
     EDoubaoRealtimeState State = EDoubaoRealtimeState::Disconnected;
     FString ConnectionID;
@@ -177,6 +185,7 @@ private:
     bool bAudioSendFailureLogged = false;
     bool bCaptureRestartAttempted = false;
     bool bCaptureStallReported = false;
+    bool bStaleAudioDropLogged = false;
     int32 ReconnectAttempts = 0;
     uint64 AudioPacketsSent = 0;
     uint64 PreviousCapturedFrames = 0;
@@ -188,10 +197,12 @@ private:
     double LastAudioStatisticsTime = 0.0;
     double AudioCaptureStartTime = 0.0;
     FTSTicker::FDelegateHandle MicrophonePumpHandle;
+    FTSTicker::FDelegateHandle ResponsePlaybackPumpHandle;
     FTSTicker::FDelegateHandle ReconnectHandle;
 
     TSharedPtr<FDoubaoWebSocketClient> WebSocketClient;
     TSharedPtr<FDoubaoMicrophoneCapture> MicrophoneCapture;
     TSharedPtr<FDoubaoAudioResampler> AudioResampler;
     TSharedPtr<FDoubaoStreamingAudioPlayer> StreamingAudioPlayer;
+    TSharedPtr<FDoubaoResponsePlaybackState> ResponsePlaybackState;
 };

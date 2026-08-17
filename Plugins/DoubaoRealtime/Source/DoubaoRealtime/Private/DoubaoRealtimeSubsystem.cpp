@@ -102,17 +102,26 @@ void UDoubaoRealtimeSubsystem::Initialize(FSubsystemCollectionBase& Collection)
     AudioResampler = MakeShared<FDoubaoAudioResampler>();
     MicrophoneCapture = MakeShared<FDoubaoMicrophoneCapture>();
     StreamingAudioPlayer = MakeShared<FDoubaoStreamingAudioPlayer>();
+    ResponsePlaybackState = MakeShared<FDoubaoResponsePlaybackState>();
+    ResponsePlaybackPumpHandle = FTSTicker::GetCoreTicker().AddTicker(
+        FTickerDelegate::CreateUObject(this, &UDoubaoRealtimeSubsystem::PumpResponsePlayback), 0.05f);
 
     UE_LOG(LogDoubaoRealtime, Log, TEXT("Doubao Realtime subsystem initialized"));
 }
 
 void UDoubaoRealtimeSubsystem::Deinitialize()
 {
+    if (ResponsePlaybackPumpHandle.IsValid())
+    {
+        FTSTicker::GetCoreTicker().RemoveTicker(ResponsePlaybackPumpHandle);
+        ResponsePlaybackPumpHandle.Reset();
+    }
     ShutdownSessionAudio();
     Disconnect();
     StreamingAudioPlayer.Reset();
     AudioResampler.Reset();
     MicrophoneCapture.Reset();
+    ResponsePlaybackState.Reset();
     WebSocketClient.Reset();
     UE_LOG(LogDoubaoRealtime, Log, TEXT("Doubao Realtime subsystem deinitialized"));
     Super::Deinitialize();
@@ -272,13 +281,19 @@ void UDoubaoRealtimeSubsystem::FinishSession()
 }
 void UDoubaoRealtimeSubsystem::StartTalking()
 {
+    RefreshResponsePlaybackState();
+    const bool bShouldInterrupt = ShouldInterruptCurrentResponse();
     const bool bMicrophoneValid = MicrophoneCapture.IsValid();
     UE_LOG(LogDoubaoRealtime, Log,
-        TEXT("StartTalking Enter State=%s SessionID=%s InputMode=%s bIsTalking=%s MicrophoneValid=%s StreamOpen=%s CaptureActive=%s AudioUploadEnabled=%s"),
+        TEXT("StartTalking Enter State=%s SessionID=%s InputMode=%s bIsTalking=%s ServerTTSActive=%s LocalAudioPlaying=%s BufferedPCMBytes=%d ShouldInterrupt=%s MicrophoneValid=%s StreamOpen=%s CaptureActive=%s AudioUploadEnabled=%s"),
         *UEnum::GetValueAsString(State),
         SessionID.IsEmpty() ? TEXT("<none>") : *SessionID,
         InputModeToString(RuntimeInputMode),
         bIsTalking ? TEXT("true") : TEXT("false"),
+        ResponsePlaybackState.IsValid() && ResponsePlaybackState->bServerTTSActive ? TEXT("true") : TEXT("false"),
+        ResponsePlaybackState.IsValid() && ResponsePlaybackState->bLocalAudioPlaying ? TEXT("true") : TEXT("false"),
+        ResponsePlaybackState.IsValid() ? ResponsePlaybackState->BufferedPCMBytes : 0,
+        bShouldInterrupt ? TEXT("true") : TEXT("false"),
         bMicrophoneValid ? TEXT("true") : TEXT("false"),
         bMicrophoneValid && MicrophoneCapture->IsStreamOpen() ? TEXT("true") : TEXT("false"),
         bMicrophoneValid && MicrophoneCapture->IsCapturing() ? TEXT("true") : TEXT("false"),
@@ -293,6 +308,22 @@ void UDoubaoRealtimeSubsystem::StartTalking()
     {
         UE_LOG(LogDoubaoRealtime, Warning, TEXT("StartTalking ignored because talking is already active"));
         return;
+    }
+    if (bShouldInterrupt)
+    {
+        UE_LOG(LogDoubaoRealtime, Log,
+            TEXT("StartTalking AutoInterrupt ReplyID=%s ServerTTSActive=%s LocalAudioPlaying=%s BufferedPCMBytes=%d"),
+            ResponsePlaybackState.IsValid() && !ResponsePlaybackState->CurrentReplyID.IsEmpty()
+                ? *ResponsePlaybackState->CurrentReplyID
+                : TEXT("<none>"),
+            ResponsePlaybackState.IsValid() && ResponsePlaybackState->bServerTTSActive ? TEXT("true") : TEXT("false"),
+            ResponsePlaybackState.IsValid() && ResponsePlaybackState->bLocalAudioPlaying ? TEXT("true") : TEXT("false"),
+            ResponsePlaybackState.IsValid() ? ResponsePlaybackState->BufferedPCMBytes : 0);
+        InterruptCurrentResponseInternal(true);
+        if (!IsSessionActive())
+        {
+            return;
+        }
     }
     if (!MicrophoneCapture.IsValid() || !AudioResampler.IsValid())
     {
@@ -381,19 +412,7 @@ void UDoubaoRealtimeSubsystem::SayHello()
 }
 void UDoubaoRealtimeSubsystem::InterruptResponse()
 {
-    if (!IsSessionActive())
-    {
-        ReportError(DoubaoEvent::ClientInterrupt, 0, TEXT("InterruptResponse requires an active session"), false);
-        return;
-    }
-    if (StreamingAudioPlayer.IsValid())
-    {
-        StreamingAudioPlayer->StopAndClear();
-    }
-    if (SendJsonEvent(DoubaoEvent::ClientInterrupt, TEXT("{}"), SessionID))
-    {
-        OnInterrupted.Broadcast();
-    }
+    InterruptCurrentResponseInternal(true);
 }
 
 bool UDoubaoRealtimeSubsystem::IsConnected() const
@@ -408,6 +427,89 @@ bool UDoubaoRealtimeSubsystem::IsSessionActive() const { return State == EDoubao
 EDoubaoRealtimeState UDoubaoRealtimeSubsystem::GetConnectionState() const { return State; }
 FString UDoubaoRealtimeSubsystem::GetDialogID() const { return DialogID; }
 FString UDoubaoRealtimeSubsystem::GetSessionID() const { return SessionID; }
+bool UDoubaoRealtimeSubsystem::IsResponsePlaying() const
+{
+    const bool bServerActive = ResponsePlaybackState.IsValid() && ResponsePlaybackState->bServerTTSActive;
+    const bool bLocalPlaying = StreamingAudioPlayer.IsValid() && StreamingAudioPlayer->IsLocalAudioPlaying();
+    const int32 BufferedBytes = StreamingAudioPlayer.IsValid() ? StreamingAudioPlayer->GetBufferedPCMBytes() : 0;
+    return bServerActive || bLocalPlaying || BufferedBytes > 0;
+}
+
+bool UDoubaoRealtimeSubsystem::ShouldInterruptCurrentResponse() const
+{
+    return ResponsePlaybackState.IsValid() && ResponsePlaybackState->ShouldInterrupt();
+}
+
+void UDoubaoRealtimeSubsystem::RefreshResponsePlaybackState()
+{
+    if (!ResponsePlaybackState.IsValid())
+    {
+        return;
+    }
+
+    if (!StreamingAudioPlayer.IsValid())
+    {
+        ResponsePlaybackState->UpdateLocalPlayback(false, 0);
+        return;
+    }
+
+    const bool bPlaybackFinished =
+        StreamingAudioPlayer->RefreshPlaybackState(ResponsePlaybackState->bServerTTSActive);
+    ResponsePlaybackState->UpdateLocalPlayback(
+        StreamingAudioPlayer->IsLocalAudioPlaying(),
+        StreamingAudioPlayer->GetBufferedPCMBytes());
+
+    if (bPlaybackFinished)
+    {
+        UE_LOG(LogDoubaoRealtime, Log,
+            TEXT("Local TTS playback finished ReplyID=%s BufferedPCMBytes=%d"),
+            ResponsePlaybackState->CurrentReplyID.IsEmpty()
+                ? TEXT("<none>")
+                : *ResponsePlaybackState->CurrentReplyID,
+            ResponsePlaybackState->BufferedPCMBytes);
+    }
+}
+
+bool UDoubaoRealtimeSubsystem::PumpResponsePlayback(float DeltaTime)
+{
+    RefreshResponsePlaybackState();
+    return true;
+}
+
+void UDoubaoRealtimeSubsystem::InterruptCurrentResponseInternal(bool bSendClientInterrupt)
+{
+    if (bSendClientInterrupt && !IsSessionActive())
+    {
+        ReportError(DoubaoEvent::ClientInterrupt, 0, TEXT("InterruptResponse requires an active session"), false);
+        return;
+    }
+
+    RefreshResponsePlaybackState();
+    const FString InterruptedReplyID =
+        ResponsePlaybackState.IsValid() ? ResponsePlaybackState->CurrentReplyID : FString();
+
+    if (StreamingAudioPlayer.IsValid())
+    {
+        StreamingAudioPlayer->StopAndClear();
+    }
+    UE_LOG(LogDoubaoRealtime, Log, TEXT("Local TTS playback stopped"));
+
+    if (ResponsePlaybackState.IsValid())
+    {
+        ResponsePlaybackState->ResetAfterInterrupt();
+    }
+    bStaleAudioDropLogged = false;
+    UE_LOG(LogDoubaoRealtime, Log, TEXT("Buffered PCM cleared"));
+
+    if (bSendClientInterrupt && SendJsonEvent(DoubaoEvent::ClientInterrupt, TEXT("{}"), SessionID))
+    {
+        UE_LOG(LogDoubaoRealtime, Log,
+            TEXT("ClientInterrupt Event=515 Sent ReplyID=%s SessionID=%s"),
+            InterruptedReplyID.IsEmpty() ? TEXT("<none>") : *InterruptedReplyID,
+            *SessionID);
+        OnInterrupted.Broadcast();
+    }
+}
 void UDoubaoRealtimeSubsystem::SetBotName(const FString& Value) { RuntimeBotName = Value; }
 void UDoubaoRealtimeSubsystem::SetSystemRole(const FString& Value) { RuntimeSystemRole = Value; }
 void UDoubaoRealtimeSubsystem::SetSpeakingStyle(const FString& Value) { RuntimeSpeakingStyle = Value; }
@@ -536,6 +638,11 @@ void UDoubaoRealtimeSubsystem::HandleBinaryMessage(TArray<uint8>&& Message)
                 SessionID = Frame.SessionID;
             }
             SetState(EDoubaoRealtimeState::SessionActive);
+            if (ResponsePlaybackState.IsValid())
+            {
+                ResponsePlaybackState->Reset();
+            }
+            bStaleAudioDropLogged = false;
             if (StreamingAudioPlayer.IsValid())
             {
                 FString AudioError;
@@ -622,15 +729,29 @@ void UDoubaoRealtimeSubsystem::HandleBinaryMessage(TArray<uint8>&& Message)
     case DoubaoEvent::TTSSentenceStart:
         {
             const TSharedPtr<FJsonObject> Payload = FindPayloadObject(ParseJsonObject(Frame.PayloadAsUtf8()));
-            ActiveTTSInfo = FDoubaoTTSInfo();
-            ActiveTTSInfo.QuestionID = GetString(Payload, TEXT("question_id"));
-            ActiveTTSInfo.ReplyID = GetString(Payload, TEXT("reply_id"));
-            ActiveTTSInfo.Text = GetString(Payload, TEXT("text"));
-            if (ActiveTTSInfo.Text.IsEmpty())
+            FDoubaoTTSInfo NewTTSInfo;
+            NewTTSInfo.QuestionID = GetString(Payload, TEXT("question_id"));
+            NewTTSInfo.ReplyID = GetString(Payload, TEXT("reply_id"));
+            NewTTSInfo.Text = GetString(Payload, TEXT("text"));
+            if (NewTTSInfo.Text.IsEmpty())
             {
-                ActiveTTSInfo.Text = GetString(Payload, TEXT("content"));
+                NewTTSInfo.Text = GetString(Payload, TEXT("content"));
             }
-            UE_LOG(LogDoubaoRealtime, Log, TEXT("TTS Started"));
+            if (ResponsePlaybackState.IsValid() &&
+                !ResponsePlaybackState->BeginResponse(NewTTSInfo.QuestionID, NewTTSInfo.ReplyID))
+            {
+                UE_LOG(LogDoubaoRealtime, Log,
+                    TEXT("Dropping stale TTS start after interrupt ReplyID=%s Generation=%llu"),
+                    NewTTSInfo.ReplyID.IsEmpty() ? TEXT("<none>") : *NewTTSInfo.ReplyID,
+                    ResponsePlaybackState->Generation);
+                break;
+            }
+            ActiveTTSInfo = MoveTemp(NewTTSInfo);
+            bStaleAudioDropLogged = false;
+            UE_LOG(LogDoubaoRealtime, Log,
+                TEXT("TTS Started ReplyID=%s Generation=%llu"),
+                ActiveTTSInfo.ReplyID.IsEmpty() ? TEXT("<none>") : *ActiveTTSInfo.ReplyID,
+                ResponsePlaybackState.IsValid() ? ResponsePlaybackState->Generation : 0);
             OnTTSStarted.Broadcast(ActiveTTSInfo);
         }
         break;
@@ -646,14 +767,35 @@ void UDoubaoRealtimeSubsystem::HandleBinaryMessage(TArray<uint8>&& Message)
         }
         break;
     case DoubaoEvent::TTSResponse:
+        if (ResponsePlaybackState.IsValid() && !ResponsePlaybackState->ShouldAcceptAudio())
+        {
+            if (!bStaleAudioDropLogged)
+            {
+                bStaleAudioDropLogged = true;
+                UE_LOG(LogDoubaoRealtime, Log,
+                    TEXT("Dropping stale TTS PCM after interrupt Generation=%llu"),
+                    ResponsePlaybackState->Generation);
+            }
+            break;
+        }
         ActiveTTSInfo.AudioBytesReceived += Frame.Payload.Num();
         if (StreamingAudioPlayer.IsValid())
         {
             StreamingAudioPlayer->QueuePcm16(Frame.Payload);
         }
+        RefreshResponsePlaybackState();
         break;
     case DoubaoEvent::TTSEnded:
-        UE_LOG(LogDoubaoRealtime, Log, TEXT("TTS Ended Bytes=%d"), ActiveTTSInfo.AudioBytesReceived);
+        if (ResponsePlaybackState.IsValid())
+        {
+            ResponsePlaybackState->MarkServerTTSEnded();
+        }
+        RefreshResponsePlaybackState();
+        UE_LOG(LogDoubaoRealtime, Log,
+            TEXT("TTS Ended Bytes=%d ServerTTSActive=false LocalAudioPlaying=%s BufferedPCMBytes=%d"),
+            ActiveTTSInfo.AudioBytesReceived,
+            ResponsePlaybackState.IsValid() && ResponsePlaybackState->bLocalAudioPlaying ? TEXT("true") : TEXT("false"),
+            ResponsePlaybackState.IsValid() ? ResponsePlaybackState->BufferedPCMBytes : 0);
         OnTTSEnded.Broadcast(ActiveTTSInfo);
         break;
     default:
@@ -877,6 +1019,11 @@ void UDoubaoRealtimeSubsystem::ShutdownSessionAudio()
     {
         StreamingAudioPlayer->Shutdown();
     }
+    if (ResponsePlaybackState.IsValid())
+    {
+        ResponsePlaybackState->Reset();
+    }
+    bStaleAudioDropLogged = false;
     ActiveTTSInfo = FDoubaoTTSInfo();
 }
 
