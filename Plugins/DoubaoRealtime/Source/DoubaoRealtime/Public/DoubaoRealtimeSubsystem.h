@@ -11,6 +11,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDoubaoErrorEvent, const FDoubaoErro
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDoubaoSessionEvent, const FDoubaoSessionInfo&, Session);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDoubaoASREvent, const FDoubaoASRResult&, Result);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDoubaoChatEvent, const FDoubaoChatResult&, Result);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDoubaoChatCompletedEvent, const FDoubaoChatResult&, Result);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDoubaoTTSEvent, const FDoubaoTTSInfo&, Info);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDoubaoUsageEvent, const FDoubaoUsageInfo&, Usage);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FDoubaoStateChangedEvent, EDoubaoRealtimeState, PreviousState, EDoubaoRealtimeState, NewState);
@@ -20,6 +21,7 @@ class FDoubaoMicrophoneCapture;
 class FDoubaoAudioResampler;
 class FDoubaoStreamingAudioPlayer;
 struct FDoubaoResponsePlaybackState;
+class FDoubaoChatResponseAggregator;
 
 UCLASS(BlueprintType)
 class DOUBAOREALTIME_API UDoubaoRealtimeSubsystem : public UGameInstanceSubsystem
@@ -127,6 +129,9 @@ public:
     FDoubaoChatEvent OnChatText;
 
     UPROPERTY(BlueprintAssignable, Category="Doubao Realtime|Events")
+    FDoubaoChatCompletedEvent OnChatCompleted;
+
+    UPROPERTY(BlueprintAssignable, Category="Doubao Realtime|Events")
     FDoubaoTTSEvent OnTTSStarted;
 
     UPROPERTY(BlueprintAssignable, Category="Doubao Realtime|Events")
@@ -168,6 +173,9 @@ private:
     bool ShouldInterruptCurrentResponse() const;
     void InterruptCurrentResponseInternal(bool bSendClientInterrupt);
     void RefreshResponsePlaybackState();
+    void AppendChatFragment(const FDoubaoChatResult& Fragment);
+    void CompleteChatResponse(const FString& QuestionID, const FString& ReplyID);
+    void ClearPendingChatResponses();
     void ReportError(int32 EventID, int32 StatusCode, const FString& Message, bool bEnterErrorState = true);
     EDoubaoRealtimeState State = EDoubaoRealtimeState::Disconnected;
     FString ConnectionID;
@@ -205,4 +213,5 @@ private:
     TSharedPtr<FDoubaoAudioResampler> AudioResampler;
     TSharedPtr<FDoubaoStreamingAudioPlayer> StreamingAudioPlayer;
     TSharedPtr<FDoubaoResponsePlaybackState> ResponsePlaybackState;
+    TSharedPtr<FDoubaoChatResponseAggregator> ChatResponseAggregator;
 };

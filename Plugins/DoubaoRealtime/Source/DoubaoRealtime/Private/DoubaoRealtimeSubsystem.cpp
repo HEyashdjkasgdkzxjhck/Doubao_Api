@@ -5,6 +5,7 @@
 #include "Audio/DoubaoAudioResampler.h"
 #include "Audio/DoubaoMicrophoneCapture.h"
 #include "Audio/DoubaoStreamingAudioPlayer.h"
+#include "Chat/DoubaoChatResponseAggregator.h"
 #include "Network/DoubaoWebSocketClient.h"
 #include "Protocol/DoubaoBinaryProtocol.h"
 #include "Protocol/DoubaoSessionPayload.h"
@@ -103,6 +104,7 @@ void UDoubaoRealtimeSubsystem::Initialize(FSubsystemCollectionBase& Collection)
     MicrophoneCapture = MakeShared<FDoubaoMicrophoneCapture>();
     StreamingAudioPlayer = MakeShared<FDoubaoStreamingAudioPlayer>();
     ResponsePlaybackState = MakeShared<FDoubaoResponsePlaybackState>();
+    ChatResponseAggregator = MakeShared<FDoubaoChatResponseAggregator>();
     ResponsePlaybackPumpHandle = FTSTicker::GetCoreTicker().AddTicker(
         FTickerDelegate::CreateUObject(this, &UDoubaoRealtimeSubsystem::PumpResponsePlayback), 0.05f);
 
@@ -122,6 +124,7 @@ void UDoubaoRealtimeSubsystem::Deinitialize()
     AudioResampler.Reset();
     MicrophoneCapture.Reset();
     ResponsePlaybackState.Reset();
+    ChatResponseAggregator.Reset();
     WebSocketClient.Reset();
     UE_LOG(LogDoubaoRealtime, Log, TEXT("Doubao Realtime subsystem deinitialized"));
     Super::Deinitialize();
@@ -273,6 +276,7 @@ void UDoubaoRealtimeSubsystem::FinishSession()
     }
 
     StopAudioInput(true);
+    ClearPendingChatResponses();
     SetState(EDoubaoRealtimeState::SessionFinishing);
     if (SendJsonEvent(DoubaoEvent::FinishSession, TEXT("{}"), SessionID))
     {
@@ -487,6 +491,13 @@ void UDoubaoRealtimeSubsystem::InterruptCurrentResponseInternal(bool bSendClient
     RefreshResponsePlaybackState();
     const FString InterruptedReplyID =
         ResponsePlaybackState.IsValid() ? ResponsePlaybackState->CurrentReplyID : FString();
+    const FString InterruptedQuestionID =
+        ResponsePlaybackState.IsValid() ? ResponsePlaybackState->CurrentQuestionID : FString();
+
+    if (ChatResponseAggregator)
+    {
+        ChatResponseAggregator->Interrupt(InterruptedQuestionID, InterruptedReplyID);
+    }
 
     if (StreamingAudioPlayer.IsValid())
     {
@@ -534,6 +545,7 @@ void UDoubaoRealtimeSubsystem::HandleWebSocketConnected()
 
 void UDoubaoRealtimeSubsystem::HandleWebSocketError(const FString& Message)
 {
+    ClearPendingChatResponses();
     ReportError(0, 0, Message);
     ScheduleReconnect();
 }
@@ -541,6 +553,7 @@ void UDoubaoRealtimeSubsystem::HandleWebSocketError(const FString& Message)
 void UDoubaoRealtimeSubsystem::HandleWebSocketClosed(int32 StatusCode, const FString& Reason, bool bWasClean)
 {
     const bool bExpected = bDisconnectRequested || bWasClean;
+    ClearPendingChatResponses();
     SetState(EDoubaoRealtimeState::Disconnected);
     if (!bExpected)
     {
@@ -642,6 +655,7 @@ void UDoubaoRealtimeSubsystem::HandleBinaryMessage(TArray<uint8>&& Message)
             {
                 ResponsePlaybackState->Reset();
             }
+            ClearPendingChatResponses();
             bStaleAudioDropLogged = false;
             if (StreamingAudioPlayer.IsValid())
             {
@@ -665,6 +679,7 @@ void UDoubaoRealtimeSubsystem::HandleBinaryMessage(TArray<uint8>&& Message)
         break;
     case DoubaoEvent::SessionFailed:
         {
+            ClearPendingChatResponses();
             const FString MessageText = Frame.PayloadAsUtf8();
             FDoubaoErrorInfo Error;
             Error.EventID = Frame.Event;
@@ -692,14 +707,27 @@ void UDoubaoRealtimeSubsystem::HandleBinaryMessage(TArray<uint8>&& Message)
             Result.Content = GetString(Payload, TEXT("content"));
             Result.QuestionID = GetString(Payload, TEXT("question_id"));
             Result.ReplyID = GetString(Payload, TEXT("reply_id"));
+            if (ChatResponseAggregator && ChatResponseAggregator->IsStale(Result.QuestionID, Result.ReplyID))
+            {
+                UE_LOG(LogDoubaoRealtime, Verbose,
+                    TEXT("Ignoring stale ChatResponse ReplyID=%s"),
+                    Result.ReplyID.IsEmpty() ? TEXT("<none>") : *Result.ReplyID);
+                break;
+            }
             OnChatText.Broadcast(Result);
+            AppendChatFragment(Result);
         }
         break;
     case DoubaoEvent::ChatTextQueryConfirmed:
         UE_LOG(LogDoubaoRealtime, Verbose, TEXT("ChatTextQuery confirmed"));
         break;
     case DoubaoEvent::ChatEnded:
-        UE_LOG(LogDoubaoRealtime, Verbose, TEXT("ChatEnded"));
+        {
+            const TSharedPtr<FJsonObject> Payload = FindPayloadObject(ParseJsonObject(Frame.PayloadAsUtf8()));
+            CompleteChatResponse(
+                GetString(Payload, TEXT("question_id")),
+                GetString(Payload, TEXT("reply_id")));
+        }
         break;
     case DoubaoEvent::ASRInfo:
         UE_LOG(LogDoubaoRealtime, Log, TEXT("ASR Started"));
@@ -1010,6 +1038,7 @@ void UDoubaoRealtimeSubsystem::StopAudioInput(bool bSendEndASR)
 
 void UDoubaoRealtimeSubsystem::ShutdownSessionAudio()
 {
+    ClearPendingChatResponses();
     StopAudioInput(false);
     if (MicrophoneCapture.IsValid())
     {
@@ -1025,6 +1054,77 @@ void UDoubaoRealtimeSubsystem::ShutdownSessionAudio()
     }
     bStaleAudioDropLogged = false;
     ActiveTTSInfo = FDoubaoTTSInfo();
+}
+
+void UDoubaoRealtimeSubsystem::AppendChatFragment(const FDoubaoChatResult& Fragment)
+{
+    if (!ChatResponseAggregator)
+    {
+        return;
+    }
+
+    if (Fragment.ReplyID.IsEmpty())
+    {
+        UE_LOG(LogDoubaoRealtime, Warning, TEXT("ChatResponse cannot be aggregated without ReplyID"));
+        return;
+    }
+
+    bool bStarted = false;
+    if (ChatResponseAggregator->Append(Fragment, bStarted) && bStarted)
+    {
+        UE_LOG(LogDoubaoRealtime, Log,
+            TEXT("ChatResponse Started ReplyID=%s QuestionID=%s"),
+            *Fragment.ReplyID,
+            Fragment.QuestionID.IsEmpty() ? TEXT("<none>") : *Fragment.QuestionID);
+    }
+}
+
+void UDoubaoRealtimeSubsystem::CompleteChatResponse(const FString& QuestionID, const FString& ReplyID)
+{
+    if (!ChatResponseAggregator)
+    {
+        return;
+    }
+    if (ReplyID.IsEmpty())
+    {
+        UE_LOG(LogDoubaoRealtime, Warning, TEXT("ChatEnded cannot complete a response without ReplyID"));
+        return;
+    }
+    if (ChatResponseAggregator->IsStale(QuestionID, ReplyID))
+    {
+        UE_LOG(LogDoubaoRealtime, Verbose, TEXT("Ignoring stale ChatEnded ReplyID=%s"), *ReplyID);
+        return;
+    }
+
+    FDoubaoChatResult Result;
+    int32 FragmentCount = 0;
+    if (!ChatResponseAggregator->Complete(QuestionID, ReplyID, Result, FragmentCount))
+    {
+        return;
+    }
+
+    if (FragmentCount == 0)
+    {
+        UE_LOG(LogDoubaoRealtime, Warning,
+            TEXT("ChatEnded received without ChatResponse fragments ReplyID=%s QuestionID=%s"),
+            *ReplyID,
+            QuestionID.IsEmpty() ? TEXT("<none>") : *QuestionID);
+    }
+    UE_LOG(LogDoubaoRealtime, Log,
+        TEXT("ChatCompleted ReplyID=%s QuestionID=%s Fragments=%d Characters=%d"),
+        *Result.ReplyID,
+        Result.QuestionID.IsEmpty() ? TEXT("<none>") : *Result.QuestionID,
+        FragmentCount,
+        Result.Content.Len());
+    OnChatCompleted.Broadcast(Result);
+}
+
+void UDoubaoRealtimeSubsystem::ClearPendingChatResponses()
+{
+    if (ChatResponseAggregator)
+    {
+        ChatResponseAggregator->Clear();
+    }
 }
 
 void UDoubaoRealtimeSubsystem::ReportError(int32 EventID, int32 StatusCode, const FString& Message, bool bEnterErrorState)

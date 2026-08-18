@@ -140,12 +140,17 @@ StopTalking 会先停止采集，排空已形成的完整音频包，再发送 E
 | OnConnectionStarted / Failed | 豆包 Connection 结果 |
 | OnSessionStarted / Finished / Failed | 会话生命周期 |
 | OnASRStarted / Text / Ended | 语音识别状态和文本 |
-| OnChatText | AI 文本回复 |
+| OnChatText | Event 550 的 AI 流式文本分片，用于实时字幕或打字机效果 |
+| OnChatCompleted | Event 559 到达时，按 ReplyID 聚合的完整一轮 AI 回复 |
 | OnTTSStarted / Sentence / Ended | TTS 状态和句子信息 |
 | OnInterrupted | ClientInterrupt 已发送 |
 | OnUsage | Token 使用量 |
 | OnError | 结构化错误 |
 | OnStateChanged | 连接/会话状态变化 |
+
+`OnChatText` 保持每个 Event 550 立即广播，插件不会为分片自动添加空格、换行或标点。
+`OnChatCompleted` 仅在有效 Event 559 时广播，适合最终 UI、聊天历史、日志和 RAG 记录。
+被 `InterruptResponse` 或 Push-To-Talk 自动打断的未完成回复会被清理，其延迟到达的 550/559 也会被忽略，不会触发正常 `OnChatCompleted`。
 
 ## 10. 状态机
 
