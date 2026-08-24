@@ -17,6 +17,7 @@ bool FDoubaoMicrophoneCapture::Start(FDoubaoAudioResampler& InResampler, FString
     }
 
     Resampler = &InResampler;
+    bAudioUploadEnabled.store(false, std::memory_order_release);
     Resampler->Reset();
     PacketSamples.Reset();
     PacketSamples.Reserve(640);
@@ -26,6 +27,7 @@ bool FDoubaoMicrophoneCapture::Start(FDoubaoAudioResampler& InResampler, FString
     PcmBytesGenerated.store(0, std::memory_order_relaxed);
     PacketsQueued.store(0, std::memory_order_relaxed);
     PacketsDequeued.store(0, std::memory_order_relaxed);
+    DiscardedPackets.store(0, std::memory_order_relaxed);
     SourceSampleRate.store(0, std::memory_order_relaxed);
     SourceChannels.store(0, std::memory_order_relaxed);
 
@@ -48,6 +50,7 @@ bool FDoubaoMicrophoneCapture::Restart(FString& OutError)
 
 bool FDoubaoMicrophoneCapture::OpenAndStart(FString& OutError)
 {
+    int32 CaptureDeviceIndex = Audio::DefaultDeviceIndex;
     Audio::FCaptureDeviceInfo DeviceInfo;
     if (Capture.GetCaptureDeviceInfo(DeviceInfo))
     {
@@ -58,11 +61,27 @@ bool FDoubaoMicrophoneCapture::OpenAndStart(FString& OutError)
     else
     {
         UE_LOG(LogDoubaoRealtime, Warning, TEXT("AudioCapture default device information is unavailable"));
+
+        TArray<Audio::FCaptureDeviceInfo> ActiveDevices;
+        const int32 NumActiveDevices = Capture.GetCaptureDevicesAvailable(ActiveDevices);
+        if (NumActiveDevices > 0 && !ActiveDevices.IsEmpty())
+        {
+            CaptureDeviceIndex = 0;
+            DeviceInfo = ActiveDevices[0];
+            UE_LOG(LogDoubaoRealtime, Warning,
+                TEXT("AudioCapture falling back to active input DeviceIndex=%d Name=%s PreferredSampleRate=%d NumChannels=%d"),
+                CaptureDeviceIndex, *DeviceInfo.DeviceName, DeviceInfo.PreferredSampleRate, DeviceInfo.InputChannels);
+        }
+        else
+        {
+            UE_LOG(LogDoubaoRealtime, Error, TEXT("AudioCapture found no active input devices"));
+        }
     }
 
     if (!Capture.IsStreamOpen())
     {
         Audio::FAudioCaptureDeviceParams Params;
+        Params.DeviceIndex = CaptureDeviceIndex;
         Params.PCMAudioEncoding = Audio::EPCMAudioEncoding::FLOATING_POINT_32;
         const Audio::FOnAudioCaptureFunction Callback =
             [this](const void* AudioData, int32 NumFrames, int32 NumChannels, int32 SampleRate, double, bool bOverflow)
@@ -73,7 +92,9 @@ bool FDoubaoMicrophoneCapture::OpenAndStart(FString& OutError)
         constexpr uint32 DesiredFramesPerBuffer = 320;
         if (!Capture.OpenAudioCaptureStream(Params, Callback, DesiredFramesPerBuffer))
         {
-            OutError = TEXT("Unable to open the default audio capture stream");
+            OutError = CaptureDeviceIndex == Audio::DefaultDeviceIndex
+                ? TEXT("Unable to open the default audio capture stream")
+                : FString::Printf(TEXT("Unable to open active audio capture device index %d"), CaptureDeviceIndex);
             Resampler = nullptr;
             return false;
         }
@@ -91,6 +112,7 @@ bool FDoubaoMicrophoneCapture::OpenAndStart(FString& OutError)
 
 void FDoubaoMicrophoneCapture::Stop()
 {
+    bAudioUploadEnabled.store(false, std::memory_order_release);
     bAcceptingAudio.store(false, std::memory_order_release);
     if (Capture.IsCapturing())
     {
@@ -124,9 +146,17 @@ bool FDoubaoMicrophoneCapture::DequeuePacket(TArray<uint8>& OutPacket)
     return true;
 }
 
-void FDoubaoMicrophoneCapture::DiscardPendingPackets()
+int32 FDoubaoMicrophoneCapture::DiscardPendingPackets()
 {
-    ClearPackets();
+    int32 Discarded = 0;
+    TArray<uint8> Packet;
+    while (PacketQueue.Dequeue(Packet))
+    {
+        ++Discarded;
+        Packet.Reset();
+    }
+    DiscardedPackets.fetch_add(static_cast<uint64>(Discarded), std::memory_order_relaxed);
+    return Discarded;
 }
 
 bool FDoubaoMicrophoneCapture::IsCapturing() const
@@ -141,7 +171,12 @@ bool FDoubaoMicrophoneCapture::IsStreamOpen() const
 
 bool FDoubaoMicrophoneCapture::IsAudioUploadEnabled() const
 {
-    return bAcceptingAudio.load(std::memory_order_acquire);
+    return bAudioUploadEnabled.load(std::memory_order_acquire);
+}
+
+void FDoubaoMicrophoneCapture::SetAudioUploadEnabled(bool bEnabled)
+{
+    bAudioUploadEnabled.store(bEnabled, std::memory_order_release);
 }
 
 FDoubaoMicrophoneStatistics FDoubaoMicrophoneCapture::GetStatistics() const
@@ -152,6 +187,7 @@ FDoubaoMicrophoneStatistics FDoubaoMicrophoneCapture::GetStatistics() const
     Result.PcmBytesGenerated = PcmBytesGenerated.load(std::memory_order_relaxed);
     Result.PacketsQueued = PacketsQueued.load(std::memory_order_relaxed);
     Result.PacketsDequeued = PacketsDequeued.load(std::memory_order_relaxed);
+    Result.DiscardedPackets = DiscardedPackets.load(std::memory_order_relaxed);
     Result.SourceSampleRate = SourceSampleRate.load(std::memory_order_relaxed);
     Result.NumChannels = SourceChannels.load(std::memory_order_relaxed);
     return Result;
@@ -183,6 +219,7 @@ void FDoubaoMicrophoneCapture::HandleCapture(
     TArray<int16> Converted;
     Resampler->Process(static_cast<const float*>(AudioData), NumFrames, NumChannels, SampleRate, Converted);
     PcmBytesGenerated.fetch_add(static_cast<uint64>(Converted.Num()) * sizeof(int16), std::memory_order_relaxed);
+
     PacketSamples.Append(Converted);
 
     constexpr int32 SamplesPerPacket = 320;

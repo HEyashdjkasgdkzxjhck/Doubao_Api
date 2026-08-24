@@ -1,6 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Misc/AutomationTest.h"
+#include "Audio/DoubaoStreamingAudioPlayer.h"
 #include "Protocol/DoubaoBinaryProtocol.h"
 #include "Protocol/DoubaoSessionPayload.h"
 #include "Dom/JsonObject.h"
@@ -135,6 +136,96 @@ bool FDoubaoAudioTaskRequestFrameTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Payload is 640 bytes"), Parsed.Payload.Num(), 640);
     TestTrue(TEXT("PCM16LE payload is unchanged"), Parsed.Payload == Pcm16LittleEndian);
     TestEqual(TEXT("Protocol/event header byte"), Bytes[1], static_cast<uint8>(0x24));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FDoubaoResponseIdleStateTest,
+    "DoubaoRealtime.Response.IdleDoesNotInterrupt",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FDoubaoResponseIdleStateTest::RunTest(const FString& Parameters)
+{
+    FDoubaoResponsePlaybackState State;
+    TestFalse(TEXT("Idle response does not require interrupt"), State.ShouldInterrupt());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FDoubaoResponseServerActiveTest,
+    "DoubaoRealtime.Response.ServerActiveInterrupts",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FDoubaoResponseServerActiveTest::RunTest(const FString& Parameters)
+{
+    FDoubaoResponsePlaybackState State;
+    TestTrue(TEXT("Response A starts"), State.BeginResponse(TEXT("question-a"), TEXT("reply-a")));
+    TestTrue(TEXT("Active server TTS requires interrupt"), State.ShouldInterrupt());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FDoubaoResponseLocalTailTest,
+    "DoubaoRealtime.Response.LocalTailAfterServerEndInterrupts",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FDoubaoResponseLocalTailTest::RunTest(const FString& Parameters)
+{
+    FDoubaoResponsePlaybackState State;
+    State.BeginResponse(TEXT("question-a"), TEXT("reply-a"));
+    State.UpdateLocalPlayback(true, 4096);
+    State.MarkServerTTSEnded();
+
+    TestFalse(TEXT("Event 359 only ends server TTS"), State.bServerTTSActive);
+    TestTrue(TEXT("Local playback remains active after Event 359"), State.bLocalAudioPlaying);
+    TestEqual(TEXT("Buffered PCM remains tracked"), State.BufferedPCMBytes, 4096);
+    TestTrue(TEXT("Local tail still requires interrupt"), State.ShouldInterrupt());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FDoubaoResponseInterruptResetTest,
+    "DoubaoRealtime.Response.InterruptClearsPlaybackAndBuildsEvent515",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FDoubaoResponseInterruptResetTest::RunTest(const FString& Parameters)
+{
+    FDoubaoResponsePlaybackState State;
+    State.BeginResponse(TEXT("question-a"), TEXT("reply-a"));
+    State.UpdateLocalPlayback(true, 4096);
+    State.ResetAfterInterrupt();
+
+    TestFalse(TEXT("Interrupt clears local playing state"), State.bLocalAudioPlaying);
+    TestEqual(TEXT("Interrupt clears buffered PCM state"), State.BufferedPCMBytes, 0);
+    TestFalse(TEXT("Interrupted response no longer requires interrupt"), State.ShouldInterrupt());
+
+    const FString SessionID = TEXT("01234567-89ab-cdef-0123-456789abcdef");
+    const FDoubaoParsedFrame Parsed = FDoubaoBinaryProtocol::Parse(
+        FDoubaoBinaryProtocol::BuildJsonEvent(DoubaoEvent::ClientInterrupt, TEXT("{}"), SessionID));
+    TestTrue(TEXT("ClientInterrupt frame parses"), Parsed.bValid);
+    TestEqual(TEXT("ClientInterrupt uses Event 515"), Parsed.Event, DoubaoEvent::ClientInterrupt);
+    TestEqual(TEXT("ClientInterrupt carries session ID"), Parsed.SessionID, SessionID);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FDoubaoResponseStalePcmGuardTest,
+    "DoubaoRealtime.Response.InterruptedReplyRejectsStalePcm",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FDoubaoResponseStalePcmGuardTest::RunTest(const FString& Parameters)
+{
+    FDoubaoResponsePlaybackState State;
+    TestTrue(TEXT("Response A starts"), State.BeginResponse(TEXT("question-a"), TEXT("reply-a")));
+    State.ResetAfterInterrupt();
+
+    TestFalse(TEXT("PCM is rejected immediately after interrupt"), State.ShouldAcceptAudio());
+    TestFalse(TEXT("A stale sentence start cannot reactivate response A"),
+        State.BeginResponse(TEXT("question-a"), TEXT("reply-a")));
+    TestFalse(TEXT("Response A residual PCM remains rejected"), State.ShouldAcceptAudio());
+    TestTrue(TEXT("A different reply starts a new generation"),
+        State.BeginResponse(TEXT("question-b"), TEXT("reply-b")));
+    TestTrue(TEXT("PCM for response B is accepted"), State.ShouldAcceptAudio());
     return true;
 }
 

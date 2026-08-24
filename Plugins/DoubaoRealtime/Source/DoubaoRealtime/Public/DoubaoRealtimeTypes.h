@@ -24,6 +24,13 @@ enum class EDoubaoInputMode : uint8
     ServerVAD
 };
 
+UENUM(BlueprintType)
+enum class EDoubaoLocalInputControlMode : uint8
+{
+    PushToTalk,
+    VoiceActivity
+};
+
 USTRUCT(BlueprintType)
 struct DOUBAOREALTIME_API FDoubaoASRResult
 {
