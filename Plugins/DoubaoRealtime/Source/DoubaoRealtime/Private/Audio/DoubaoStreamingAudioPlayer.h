@@ -18,15 +18,14 @@ struct FDoubaoResponsePlaybackState
 
     bool BeginResponse(const FString& InQuestionID, const FString& InReplyID)
     {
+        if (IsInterruptedResponse(InQuestionID, InReplyID))
+        {
+            return false;
+        }
         if (bDropStaleAudio)
         {
             const bool bHasResponseIdentity = !InQuestionID.IsEmpty() || !InReplyID.IsEmpty();
-            const bool bMatchesInterruptedResponse =
-                !InterruptedReplyID.IsEmpty() && !InReplyID.IsEmpty()
-                    ? InterruptedReplyID == InReplyID
-                    : !InterruptedQuestionID.IsEmpty() && !InQuestionID.IsEmpty() &&
-                        InterruptedQuestionID == InQuestionID;
-            if (!bHasResponseIdentity || bMatchesInterruptedResponse)
+            if (!bHasResponseIdentity)
             {
                 return false;
             }
@@ -40,8 +39,33 @@ struct FDoubaoResponsePlaybackState
         CurrentReplyID = InReplyID;
         bServerTTSActive = true;
         bDropStaleAudio = false;
-        InterruptedQuestionID.Reset();
-        InterruptedReplyID.Reset();
+        return true;
+    }
+
+    bool IsInterruptedResponse(const FString& QuestionID, const FString& ReplyID) const
+    {
+        if (!ReplyID.IsEmpty() && !InterruptedReplyID.IsEmpty())
+        {
+            return ReplyID == InterruptedReplyID;
+        }
+        return !QuestionID.IsEmpty() && !InterruptedQuestionID.IsEmpty() &&
+            QuestionID == InterruptedQuestionID;
+    }
+
+    bool ShouldAcceptControlEvent(const FString& QuestionID, const FString& ReplyID) const
+    {
+        if (IsInterruptedResponse(QuestionID, ReplyID))
+        {
+            return false;
+        }
+        if (bDropStaleAudio && QuestionID.IsEmpty() && ReplyID.IsEmpty())
+        {
+            return false;
+        }
+        if (!ReplyID.IsEmpty() && !CurrentReplyID.IsEmpty() && ReplyID != CurrentReplyID)
+        {
+            return false;
+        }
         return true;
     }
 

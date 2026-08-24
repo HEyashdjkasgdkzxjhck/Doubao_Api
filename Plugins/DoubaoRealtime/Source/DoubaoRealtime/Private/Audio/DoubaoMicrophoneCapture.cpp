@@ -17,6 +17,7 @@ bool FDoubaoMicrophoneCapture::Start(FDoubaoAudioResampler& InResampler, FString
     }
 
     Resampler = &InResampler;
+    bAudioUploadEnabled.store(false, std::memory_order_release);
     Resampler->Reset();
     PacketSamples.Reset();
     PacketSamples.Reserve(640);
@@ -26,6 +27,7 @@ bool FDoubaoMicrophoneCapture::Start(FDoubaoAudioResampler& InResampler, FString
     PcmBytesGenerated.store(0, std::memory_order_relaxed);
     PacketsQueued.store(0, std::memory_order_relaxed);
     PacketsDequeued.store(0, std::memory_order_relaxed);
+    DiscardedPackets.store(0, std::memory_order_relaxed);
     SourceSampleRate.store(0, std::memory_order_relaxed);
     SourceChannels.store(0, std::memory_order_relaxed);
 
@@ -110,6 +112,7 @@ bool FDoubaoMicrophoneCapture::OpenAndStart(FString& OutError)
 
 void FDoubaoMicrophoneCapture::Stop()
 {
+    bAudioUploadEnabled.store(false, std::memory_order_release);
     bAcceptingAudio.store(false, std::memory_order_release);
     if (Capture.IsCapturing())
     {
@@ -143,9 +146,17 @@ bool FDoubaoMicrophoneCapture::DequeuePacket(TArray<uint8>& OutPacket)
     return true;
 }
 
-void FDoubaoMicrophoneCapture::DiscardPendingPackets()
+int32 FDoubaoMicrophoneCapture::DiscardPendingPackets()
 {
-    ClearPackets();
+    int32 Discarded = 0;
+    TArray<uint8> Packet;
+    while (PacketQueue.Dequeue(Packet))
+    {
+        ++Discarded;
+        Packet.Reset();
+    }
+    DiscardedPackets.fetch_add(static_cast<uint64>(Discarded), std::memory_order_relaxed);
+    return Discarded;
 }
 
 bool FDoubaoMicrophoneCapture::IsCapturing() const
@@ -160,7 +171,12 @@ bool FDoubaoMicrophoneCapture::IsStreamOpen() const
 
 bool FDoubaoMicrophoneCapture::IsAudioUploadEnabled() const
 {
-    return bAcceptingAudio.load(std::memory_order_acquire);
+    return bAudioUploadEnabled.load(std::memory_order_acquire);
+}
+
+void FDoubaoMicrophoneCapture::SetAudioUploadEnabled(bool bEnabled)
+{
+    bAudioUploadEnabled.store(bEnabled, std::memory_order_release);
 }
 
 FDoubaoMicrophoneStatistics FDoubaoMicrophoneCapture::GetStatistics() const
@@ -171,6 +187,7 @@ FDoubaoMicrophoneStatistics FDoubaoMicrophoneCapture::GetStatistics() const
     Result.PcmBytesGenerated = PcmBytesGenerated.load(std::memory_order_relaxed);
     Result.PacketsQueued = PacketsQueued.load(std::memory_order_relaxed);
     Result.PacketsDequeued = PacketsDequeued.load(std::memory_order_relaxed);
+    Result.DiscardedPackets = DiscardedPackets.load(std::memory_order_relaxed);
     Result.SourceSampleRate = SourceSampleRate.load(std::memory_order_relaxed);
     Result.NumChannels = SourceChannels.load(std::memory_order_relaxed);
     return Result;
@@ -202,6 +219,7 @@ void FDoubaoMicrophoneCapture::HandleCapture(
     TArray<int16> Converted;
     Resampler->Process(static_cast<const float*>(AudioData), NumFrames, NumChannels, SampleRate, Converted);
     PcmBytesGenerated.fetch_add(static_cast<uint64>(Converted.Num()) * sizeof(int16), std::memory_order_relaxed);
+
     PacketSamples.Append(Converted);
 
     constexpr int32 SamplesPerPacket = 320;
