@@ -1,13 +1,15 @@
-# Doubao Realtime for Unreal Engine 5.7
+# Doubao Realtime for Unreal Engine 5.6 / 5.7
 
 `DoubaoRealtime` is a content-free Runtime C++ plugin for Volcengine/Doubao realtime dialogue. It uses Unreal Engine's WebSockets, AudioCapture, and procedural audio APIs; no project module, Blueprint asset, SoundWave asset, or third-party library is required.
 
 ## Installation and configuration
 
-1. Copy the complete `DoubaoRealtime` directory into a UE 5.7 C++ project's `Plugins` directory.
+1. Copy the complete `DoubaoRealtime` directory into a UE 5.6 or UE 5.7 C++ project's `Plugins` directory. The final path must be `YourProject/Plugins/DoubaoRealtime/DoubaoRealtime.uplugin`.
 2. Generate project files, build, and enable **Doubao Realtime** and **Audio Capture**.
 3. In **Project Settings > Plugins > Doubao Realtime**, enter Endpoint, App ID, Access Key, Resource ID, and App Key. The Access Key is never written to plugin logs.
 4. Obtain the subsystem with the Blueprint node **Get Doubao Realtime Subsystem**.
+
+For the complete Chinese installation, Blueprint, Push-To-Talk, VoiceActivity, Barge-in, pause/resume, diagnostics, and recovery guide, see [DoubaoRealtime 详细使用教程](../../Docs/DoubaoRealtime使用教程.md).
 
 ## Blueprint flow
 
